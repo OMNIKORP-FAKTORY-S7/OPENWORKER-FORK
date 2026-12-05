@@ -9,7 +9,7 @@ The bounded node choices are `Standard_D4s_v5`, `Standard_D8s_v5` and
 with available quota and no applicable subscription restriction. The four-vCPU
 choices provide 16 GiB per node; the reference creates two Ubuntu nodes.
 
-When the exported plan includes infrastructure, `ows deploy azure preflight`
+When the exported plan includes infrastructure, `owcluster deploy azure preflight`
 also checks the selected SKU's architecture, capabilities and regional eligibility,
 plus unused regional and VM-family quota for the initial node pool. Zone-only
 restrictions remain visible because the reference does not request availability
@@ -22,7 +22,7 @@ Azure's SKU catalog can take over a minute to enumerate. For an infrastructure
 plan, allow a bounded longer read without changing the subscription or retrying:
 
 ```sh
-ows deploy azure preflight --plan ./azure-infrastructure --out ./azure-preflight \
+owcluster deploy azure preflight --plan ./azure-infrastructure --out ./azure-preflight \
   --timeout-seconds 180 --overall-timeout-seconds 300
 ```
 
@@ -58,3 +58,27 @@ OpenShell compatibility and independent cleanup in your subscription before use.
 
 Start with the [service CLI](../../../harness/service-cli/README.md) and
 [deployment options](deployment.md).
+
+## Plan a deployment from source
+
+The service CLI is a source-built operator tool, separate from the npm SDK. This
+experimental flow requires authenticated cloud access, scoped bootstrap permissions,
+a prepared setup profile and a release manifest with pinned images. The config
+alone is not sufficient for a fresh account.
+
+```sh
+cargo build --manifest-path harness/Cargo.toml --locked --release -p openworker-service-cli
+cp deploy/service/up/azure.yaml deployment.yaml
+# Edit the account/subscription, region, sizing and reviewed setup references.
+harness/target/release/ows deploy azure up --config deployment.yaml --plan-only
+```
+
+Review the plan and prerequisites before provisioning. To apply that reviewed
+configuration, run the same command without `--plan-only`. It requests approval
+before cloud changes. Plan estimates and budget values are not hard billing caps.
+Keep the deployment state directory for resume and cleanup.
+
+Use the [complete coordinator instructions](../../../deploy/service/up/README.md)
+for setup identities, image preparation, private access and connection output.
+The forthcoming consolidated YAML and UI/recording controls are being qualified
+separately; do not assume an older `ows` binary accepts those options.

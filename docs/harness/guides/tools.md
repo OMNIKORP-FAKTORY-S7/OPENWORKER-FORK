@@ -75,6 +75,35 @@ Callbacks use the application's privileges. For scoped filesystem operations,
 see the complete [file-organizer tools](../../../skills/openworker-harness-builder/assets/local-script/file-tools.mjs)
 and [Node example](../../../skills/openworker-harness-builder/references/local-script.md).
 
+## Connect an MCP server
+
+Connect a trusted remote server or launch a local executable before creating the
+agent. Select only the discovered tools that the application needs.
+
+```typescript
+import type { Harness } from '@openworkerai/harness-sdk';
+
+export async function connectCompanyTools(harness: Harness) {
+  await harness.connectMcpServer({
+    name: 'company', transport: 'streamable-http',
+    url: 'https://mcp.example.com/mcp',
+  });
+}
+
+// Or launch an app-installed executable:
+export async function startLocalTools(harness: Harness) {
+  await harness.startMcpServer({
+    name: 'local-tools', program: '/absolute/path/to/mcp-server', args: [],
+  });
+}
+```
+
+These are alternative registrations with application-owned endpoints/programs.
+Choose installed qualified tool names in the agent definition after discovery.
+A remote MCP server executes its tools remotely; a local MCP executable runs with
+its host process permissions. See the [SDK reference](reference.md) for connection
+options and [OpenShell](openshell.md) for the separate execution boundary.
+
 ## Tool names and directory scope
 
 Register/select `files.move_file`; the model-facing alias is `files__move_file`.
@@ -92,6 +121,23 @@ OpenShell does not move arbitrary Node callbacks into its sandbox.
 For external services, keep endpoints and credentials in trusted registration
 configuration. Guardrails may inspect selected arguments/results, and authorization
 still runs before execution. See [Guardrails guide](guardrails.md).
+
+## File access outside the workspace
+
+Set `neverAllowReadWriteOutsideWorkspace: true` on a TypeScript agent or
+cluster `RuntimeProfile` to reject outside-workspace file calls before approval.
+In Rust, use `Agent::never_allow_read_write_outside_workspace(true)` or the
+matching runtime profile field. The default is `false` with and without OpenShell.
+A child inherits a stricter setting from its parent.
+
+With OpenShell and the LLM reviewer enabled, the first-party
+`coding.read_file`, `coding.write_file` and `coding.edit_file` tools can request
+an exact absolute path. The reviewer sees the path, operation and that it falls
+outside the workspace-relative scope. Approval covers one call and is subject
+to the sandbox filesystem policy. Outside writes require an existing parent
+directory. Unsandboxed built-in file tools and workspace-provider file tools
+continue to use workspace-relative paths. Shell commands use the execution
+environment's filesystem policy.
 
 ## Correlate tool activity in your UI
 
@@ -152,3 +198,33 @@ and history contain a reference, not pixels. Older images must be recaptured whe
 needed. The provider receives pixels and applies its own retention rules. This API
 does not grant capture permission or make callbacks sandboxed: applications must
 authorize and constrain what they capture. Plain JSON return values are unchanged.
+
+## Display tool activity
+
+On `tool_started` and `tool_finished`, `summary.tool` keeps the model alias
+(for example, `files__move_file`). `summary.qualifiedName` identifies the
+registered tool (`files.move_file`), and `summary.modelAlias` explicitly records
+the alias. Names come from the installed registry, including custom MCP aliases.
+Older hosts may omit the additional fields.
+
+```typescript
+for await (const item of run.events()) {
+  const step = item.summary;
+  if (step?.type === 'tool_started') {
+    console.log(step.qualifiedName ?? step.tool, step.arguments);
+    // Correlate with the callback using item.sessionId,
+    // item.event.turn_id and step.callId.
+  }
+}
+```
+
+Start arguments come from the released journal event, after applicable input
+checks and transformations. They can be absent on older hosts or explicitly
+`null` when withheld. Finished events do not repeat them. Treat arguments as
+potentially sensitive when choosing what to display or log.
+
+Application callbacks receive `context.qualifiedName`, `context.modelAlias` and
+`context.callId` as well as session/turn IDs. Approval interruptions expose the
+same identities as `qualified_name` and `model_alias`, retaining the existing
+`tool` field. A callback can run before your UI consumes its recorded start event;
+use these IDs to reconcile activity, rather than assuming delivery order.

@@ -488,11 +488,11 @@ not contain admin certificates, bearer tokens, database passwords or model keys.
 
 The installer needs a private network/DNS path to AKS, `kubelogin` with Azure CLI
 login in the pinned tenant, `kubectl`, Helm, a reviewed platform manifest and the
-reviewed, pinned OpenShell archive/images (0.1.3 or 0.1.7). Installing OpenShell/Agent Sandbox requires
+reviewed, pinned OpenShell archive/images (0.1.3, 0.1.7 or 0.1.8). Installing OpenShell/Agent Sandbox requires
 reviewed cluster-scoped Kubernetes rights; namespace RBAC alone is insufficient.
 No provider/plugin/component is installed implicitly by preparing this handoff.
 
-Run `ows deploy cluster plan --config cluster-install.json --out NEW_STATE`, then
+Run `owcluster deploy cluster plan --config cluster-install.json --out NEW_STATE`, then
 review its digest. Use shared `platform`, `apply --openshell-only`, `secrets`,
 `apply`, `status` and `destroy` commands with that exact digest. The installer
 checks live ARM/control ownership and a recent external heartbeat before new

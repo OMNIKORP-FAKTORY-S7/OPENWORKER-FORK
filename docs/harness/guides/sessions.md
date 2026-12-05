@@ -1,4 +1,4 @@
-# Sessions and teams
+# Sessions and recovery
 
 An agent is a reusable definition. A session is its durable conversation and
 execution state. Sending a message starts a run; the run exposes events and a final
@@ -11,17 +11,47 @@ unknown, inspect its status before retrying it.
 
 ## Agent identity and workspace
 
-Agent names identify persisted immutable definitions. Changing instructions,
-tools, approval mode or other definition fields requires a new name. Identical
-registration is idempotent; creating another session does not replace a definition.
-Keep old identities for their existing sessions. A fresh state directory is a
-separate development environment, not a migration of existing conversations.
+Agent names identify persisted definitions. Changing instructions or other
+definition fields normally requires a new name. Identical registration is
+idempotent. For local app tool edits, see [Tool changes and saved sessions](#tool-changes-and-saved-sessions).
+Use the session approval API to switch between manual approval and LLM review.
 
 An explicit `workspace` selects the working directory. Omitting it normally
 allocates a private scratch workspace. `scratch: false` requires an explicit
 workspace; `scratch: true` cannot accompany one. Scratch does not promise automatic
 deletion. Keep state outside files available to tools, and enforce directory scope
 in app callbacks; a workspace is not an OS sandbox.
+
+## Continue after an application restart
+
+Save the session reference with your application's conversation and owner record:
+
+```typescript
+const session = await agent.newSession();
+const reference = session.reference(); // Persist in the application's database.
+await session.run('Investigate this support request.');
+```
+
+After starting the harness with the same persistent state and registering the
+same agent definition, load that record and reattach:
+
+```typescript
+const session = await agent.resumeSession(reference);
+const state = await session.state(); // Inspect pending work or interactions first.
+// Submit a new message only when the session is ready for it.
+const result = await session.run('What should we do next?');
+```
+
+Your app authorizes the user before loading the reference. Recovery uses the saved
+execution state; it does not rerun old tool calls as a new task. Restore model
+credentials at startup when using memory-only credential storage.
+
+Sessions created from SDK agent definitions can continue across compatible
+runtime builds with the same agent, tool definitions and execution policies.
+The runtime can also upgrade sessions from the published beta.3 and beta.5
+runtimes when those settings match the saved execution identity. If the identity
+is incompatible, resume returns `SessionExecutionMismatch`. Use the original
+runtime and configuration to open that session.
 
 ## Context and limits for each turn
 
@@ -203,58 +233,118 @@ existing agent definitions and session schema digests across upgrades.
 
 ## Standalone sub-agents
 
-Requires a runtime advertising `standalone_subagents`, available in native
-runtime 0.1.0-beta.3. An ordinary agent can let its model delegate work:
-
-<!-- sdk-tabs -->
-### TypeScript
-
-```typescript
-const assistant = harness.createAgent({
-  name: "assistant",
-  instructions: "Delegate source reviews and combine the findings.",
-  tools: ["coding.read_file", "coding.list_files"],
-  subagents: { enabled: true },
-});
-```
-
-### Rust
-
-```rust
-let assistant = Agent::new("assistant")
-    .instructions("Delegate source reviews and combine the findings.")
-    .tool("coding.read_file")
-    .tool("coding.list_files")
-    .allow_subagents(true);
-```
-<!-- /sdk-tabs -->
-
-The model receives `create_sub_agent`. It supplies an instance ID, system prompt,
-explicit task/context, a subset of its tools and `execution: "sync"` or `"async"`.
-Each child starts with a fresh conversation. No parent history is copied.
-Sync waits without occupying a worker slot; async returns a durable child identity.
-
-Parent and child exchange messages through durable inboxes. The parent can wait,
-cancel a running child or close it. A completed child can accept follow-up work;
-explicitly cancelled or closed children do not automatically resume. Creation uses
-normal approval policy and does not approve subsequent child tools.
-
-Children initially share the parent's workspace and sandbox; assign separate
-paths for concurrent edits. Service profiles must allow a shared environment.
-Defaults allow four active children and 32 retained child identities. Shared scope
-budgets count parent and child work; children cannot reset the allowance or spawn
-further descendants. Existing explicit teams remain available separately.
-
-See the [complete tool contract and configuration](../../../skills/openworker-harness-builder/references/subagents.md).
+Enable delegation on a normal agent, then let its model create and message children.
+See [sub-agents and teams](subagents.md) for configuration, the model-facing tool
+and workspace behavior.
 
 ## Teams
 
-A lead can create multiple instances of registered agent types, communicate through
-durable inboxes/board mentions and wait without keeping an execution slot occupied.
-Shared workspaces use separate worktrees; independent sandboxes exchange changes
-through explicit handoff. Team creation does not enlarge the lead's permissions.
+Use an explicit team for named agent types, board communication and configurable
+sandbox placement. [Compare teams with standalone sub-agents](subagents.md#choose-how-agents-work-together).
 
-Continue with the [Rust SDK](../../../harness/harness-sdk/README.md) or
-[TypeScript SDK](../../../harness/typescript-sdk/README.md) for session and team
-APIs. See [alignment](alignment.md) for approval behavior and
-[deployment options](deployment.md) for shared service storage.
+### Tool changes and saved sessions
+
+Registering tools in the host catalog does not grant them to existing sessions.
+The session's bound tools define what it can call. An API for explicitly granting
+a newly registered tool to an existing session requires a separate change to
+session tool bindings and policy resolution.
+
+The intended API is `session.addTools(["app.lookup"])`. A trusted caller would
+add registered tools between turns, with the runtime checking their routes and
+permissions against app and cluster policy before persisting the expanded list.
+The new tools would use the session's existing approval mode. This API is planned.
+
+When execution discovers an updated catalog, the runtime compares the tools
+bound to the session. An unrelated catalog change does not affect those
+bindings. A changed descriptor invalidates decisions for that tool and requires
+a fresh approval. A missing descriptor makes the tool unavailable and leaves
+the other tools usable. The `tools_bound` journal event reports changed and
+unavailable aliases. Clients can present this event when a saved session starts
+executing again.
+
+A legacy catalog fingerprint that still matches preserves the session's
+approvals. If it differs, the runtime keeps the bundle's tool list and requires
+fresh approvals because the old hash cannot identify individual changes. This
+comparison applies to catalog discovery. The separately pinned host executable,
+installed bundle, and resource policy still have to match.
+
+Application tool definitions registered with `registerTools()` are pinned by
+default. During local development with SQLite and `sandbox: "off"`, start the
+harness with `toolFingerprinting: false` to edit a standalone agent's app tools
+and keep its saved conversations.
+
+```typescript
+const harness = await Harness.start({
+  stateDir: appStateDir,
+  sandbox: "off",
+  toolFingerprinting: false,
+});
+await harness.registerTools(appTools);
+const agent = harness.createAgent({ ...agentDefinition, tools: currentToolNames });
+const session = await agent.resumeSession(savedReference);
+```
+
+After you edit a callback's schema, or add, remove or rename an application
+tool, restart the app and register the current definitions before reattaching.
+Keep the same state directory and agent name. Finish or cancel active turns
+before editing tools. The runtime checks the new definitions before executing
+the next turn. Added or changed tools need fresh approval, and saved grants
+for unchanged tools can still apply. Instructions, execution policies and
+non-application tool bindings remain pinned.
+
+### Change how a session approves calls
+
+Use the session API between turns to switch between human approval and LLM
+review. An active turn, including one waiting for an answer or approval, must
+finish or be cancelled first.
+
+```typescript
+await session.setApprovalMode({
+  mode: "auto",
+  reviewerModel: { provider: "anthropic", name: "claude-sonnet-5-5" },
+});
+await session.setApprovalMode({ mode: "always" });
+```
+
+In Rust, call `session.set_approval_mode(SessionApprovalMode::Auto(model)).await?`
+or `session.set_approval_mode(SessionApprovalMode::Always).await?`. The choice
+survives restart and applies to that session. Existing valid session grants and
+security policies still apply.
+
+### Compact a saved session
+
+Set `compaction.maxTriggerTokens` and `compaction.keepRecentTokens` in
+`Harness.start()` to tune automatic compaction. The trigger is the lower of
+the cap and `contextWindow × triggerAtContextFraction`. The cap defaults to
+250,000 tokens. By default, compaction targets one quarter of the effective
+trigger for recent history. It keeps message and tool-call groups together.
+Read the effective settings from `(await session.state()).compaction`.
+
+Call `await session.compact({ additionalInstructions: "Keep unresolved tasks." })`
+between turns. It uses the configured compaction model and guidance, with
+the supplied instructions added for this call. It returns a summary and
+estimated history token counts before and after, or `null` when there is
+nothing eligible to compact. The SDK rejects the request while a turn is
+running or waiting for a decision.
+
+Use `session.compact({ keepRecentTokens: 2_000 })` to retain less history on
+one manual compaction. In Rust, use `compaction_max_trigger_tokens()` and
+`compaction_keep_recent_tokens()` on the harness builder, then read the
+settings with `session.compaction_policy()`. For a one-time override, set
+`ManualCompactionOptions.keep_recent_tokens` and pass the options to
+`session.compact_with_options()`.
+
+The raw session journal records `compacting` and `compacted` on success.
+A started compaction that cannot apply emits `compaction_finished` with its
+outcome. Both ending events include the token estimates. A summarizer call
+emits `model_usage` when the provider reports usage. Replay these events
+using the session ID with `event/read`. The original transcript
+remains available. The estimates cover history, excluding tool schemas
+and other context injected at request time.
+
+### Display a run that reached a limit
+
+Check `result.limitReached` (Rust `result.limit_reached`) before displaying
+`finalOutput` as a completed answer. It carries the reason, configured
+limits and usage counters. The raw journal records `turn_budget_exceeded`.
+`finalOutput` contains model text if available.

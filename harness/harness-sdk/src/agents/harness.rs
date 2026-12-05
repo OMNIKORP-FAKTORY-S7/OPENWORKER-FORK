@@ -43,6 +43,23 @@ impl HarnessBuilder {
         self.desktop.safety = config;
         self
     }
+    pub fn integration(mut self, id: impl Into<String>, settings: serde_json::Value) -> Self {
+        self.desktop.integrations.insert(id.into(), settings);
+        self
+    }
+    pub fn integration_policy(
+        mut self,
+        id: impl Into<String>,
+        mode: crate::integrations::Mode,
+    ) -> Self {
+        self.desktop.integration_policies.insert(id.into(), mode);
+        self
+    }
+    /// Custom crates execute in the embedded host. Managed hosts register their own compiled crates.
+    pub fn integration_registry(mut self, registry: crate::integrations::Registry) -> Self {
+        self.desktop.integration_registry = registry;
+        self
+    }
     pub fn model_provider(mut self, provider: crate::ModelProvider) -> Self {
         self.providers.push(provider);
         self
@@ -73,6 +90,16 @@ impl HarnessBuilder {
     }
     pub fn compact_at_context_fraction(mut self, value: f64) -> Self {
         self.desktop.compaction.threshold_pct = value;
+        self
+    }
+    /// Cap the fraction-derived automatic compaction trigger (512–1,000,000).
+    pub fn compaction_max_trigger_tokens(mut self, tokens: usize) -> Self {
+        self.desktop.compaction.cap_tokens = tokens;
+        self
+    }
+    /// Target for the recent history retained as-is (0–1,000,000).
+    pub fn compaction_keep_recent_tokens(mut self, tokens: usize) -> Self {
+        self.desktop.compaction.keep_recent_tokens = Some(tokens);
         self
     }
     pub async fn start(self) -> Result<Harness> {
@@ -150,18 +177,23 @@ impl HarnessBuilder {
         self
     }
 
-    fn prepare(&self) -> Result<HostConfig> {
+    fn prepare(&self, managed: bool) -> Result<HostConfig> {
         let state_dir = self
             .state_dir
             .clone()
             .map(Ok)
             .unwrap_or_else(crate::desktop::default_state_dir)?;
-        let runner = self
-            .runner
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(crate::desktop::default_executable)?;
-        if !state_dir.is_absolute() || !runner.is_absolute() {
+        let tool_free = super::compile::flatten(&self.agents)?
+            .iter()
+            .all(|(_, (agent, _))| agent.tools.is_empty());
+        let runner = match &self.runner {
+            Some(path) => Some(path.clone()),
+            None if !managed && self.sandbox == Sandbox::Off && tool_free => {
+                crate::desktop::optional_default_executable()?
+            }
+            None => Some(crate::desktop::default_executable()?),
+        };
+        if !state_dir.is_absolute() || runner.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err(Error::InvalidInput(
                 "State directory and runner paths must be absolute".into(),
             ));
@@ -189,7 +221,7 @@ impl HarnessBuilder {
 
     /// Run the engine inside this process (your Tokio runtime, your tools).
     pub async fn embedded(self) -> Result<Harness> {
-        let host = self.prepare()?;
+        let host = self.prepare(false)?;
         let client = HarnessClient::embedded_host(host, self.registry, self.options).await?;
         let harness = Harness::connect(client).await?;
         if self
@@ -214,7 +246,12 @@ impl HarnessBuilder {
 
     /// Run the engine in an SDK-owned child process with bounded restarts.
     pub async fn managed(self, program: PathBuf, restart: RestartPolicy) -> Result<Harness> {
-        let host = self.prepare()?;
+        if !self.desktop.integration_registry.catalog().is_empty() {
+            return Err(Error::Setup(
+                "Register custom integration crates in the managed host executable".into(),
+            ));
+        }
+        let host = self.prepare(true)?;
         let client = HarnessClient::managed_host(
             HostProcessConfig {
                 program,
